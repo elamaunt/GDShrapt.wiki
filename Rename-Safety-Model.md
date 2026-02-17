@@ -1,5 +1,3 @@
-# Rename Safety Model
-
 This page explains how `gdshrapt rename` stays safe on real-world GDScript codebases that mix typed code, dynamic dispatch, and scene metadata.
 
 GDShrapt’s primary feature is **safe project-wide rename with confidence levels**. The tool is conservative by default: it **applies only Strict edits**, while still surfacing lower-confidence candidates for review.
