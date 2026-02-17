@@ -1,0 +1,1033 @@
+This page is a **reference** of what GDShrapt can analyze and refactor today (and what the engine is designed to support).
+
+If you’re new here, start with:
+1) **Engine Overview (Semantic Core)**
+2) **Rename Safety Model**
+3) **CLI Output Legend**
+
+---
+
+## Scope
+
+GDShrapt focuses on:
+- **Project-wide semantic analysis** of GDScript (offline)
+- **Confidence-aware refactoring** (safe-by-default)
+- Outputs suitable for **CLI automation**, **LSP editor features**, and **in-editor workflows**
+
+---
+
+## Contents
+
+- [Semantic analysis](#semantic-analysis)
+- [Type inference and narrowing](#type-inference-and-narrowing)
+- [Symbol resolution and indexing](#symbol-resolution-and-indexing)
+- [Scene awareness](#scene-awareness)
+- [Refactoring engine](#refactoring-engine)
+- [Diagnostics (validate/lint/format)](#diagnostics-validatelintformat)
+- [Tooling surfaces (CLI/LSP/Plugin)](#tooling-surfaces-clilspplugin)
+
+---
+
+## Semantic analysis
+
+The engine builds a project model from:
+- `.gd` scripts
+- project configuration
+- `.tscn` scenes (nodes + signal connections)
+- built-in Godot type metadata (TypesMap)
+
+It then provides:
+- symbol tables and cross-file resolution
+- flow-sensitive type inference
+- reference indexing (find refs, rename planning, etc.)
+
+
+---
+
+## Type inference and narrowing
+
+### Type inference engine
+
+### Expression Type Inference
+
+The engine infers types for every GDScript expression:
+
+| Expression | Inferred Type |
+|------------|--------------|
+| Integer literal (`42`) | `int` |
+| Float literal (`3.14`) | `float` |
+| String literal (`"hello"`) | `String` |
+| StringName literal (`&"name"`) | `StringName` |
+| Boolean literal (`true`) | `bool` |
+| Null literal (`null`) | `null` |
+| String interpolation (`"Hello %s" % name`) | `String` |
+| Array initializer (`[1, 2, 3]`) | `Array[int]` (element type inferred) |
+| Dictionary initializer (`{"a": 1}`) | `Dictionary[String, int]` (key/value types inferred) |
+| Identifier (`my_var`) | Resolved via scope chain: local > parameter > class > inherited > autoload > global |
+| Member access (`obj.property`) | Resolve receiver type, then lookup member in type hierarchy |
+| Method call (`obj.method()`) | Return type from method signature or inference |
+| Binary operation (`a + b`) | Operator result type (`int + int` > `int`, `int + float` > `float`) |
+| Unary operation (`not x`, `-y`) | `not` > `bool`, `-` > numeric type |
+| Type cast (`x as Node`) | Target type |
+| Type check (`x is Node`) | `bool` (+ type narrowing in subsequent code) |
+| Index/subscript (`arr[i]`) | Element type from `Array[T]`, `Dictionary[K,V]`, `String` > `String` |
+| Ternary (`x if cond else y`) | Union of branch types |
+| Await (`await signal`) | Unwrapped signal/coroutine type |
+| Preload (`preload("res://...")`) | Resolved resource type from path |
+| Load (`load("res://...")`) | Resolved resource type from path |
+| Node path (`$Path`, `%Unique`) | Node type from scene hierarchy |
+| Match expression | Type from matched pattern |
+| Assignment (`x = val`) | Assigned value type |
+| Lambda (`func(x): return x`) | Body return type inference |
+| Static var | Type from initializer |
+| Const | Type from initializer value |
+
+### Bidirectional Inference
+
+- **Forward**: expression > type (standard direction)
+- **Backward**: expected type > constraints (used for call site parameter inference, container element inference)
+
+### Method Return Type Inference
+
+- Collects all `return` statements in method body
+- Computes union of return types across all branches
+- Tracks branch context (if/else/for/while/match)
+- Handles implicit returns (end of method without return > `null`)
+- Thread-safe inference with `ConcurrentDictionary` for parallel project analysis
+- Double-check pattern for race protection between threads
+
+### Generic Type Inference
+
+- `Array[T]` — element type extraction and validation
+- `Dictionary[K,V]` — key/value type extraction
+- Packed arrays (`PackedVector3Array`, `PackedFloat32Array`, etc.) — element type mappings
+- Generic type parameter count validation (`Array[int, String]` > error)
+- Hashable key type validation for Dictionary (`Dictionary[Array, int]` > error, Array not hashable)
+
+### Recursion Protection
+
+- `MaxInferenceDepth = 50` — deep expression chains fall back to `Variant`
+- Per-method inference guards (`ConcurrentDictionary`) prevent concurrent inference of same method
+- Per-expression guards (`HashSet`) prevent re-entrant inference cycles
+- Returns `Variant` on cycle detection
+
+---
+
+##  Flow-Sensitive Analysis
+
+### SSA-Style Flow Analyzer (per method)
+
+- Variable type tracking through assignments — type changes at each assignment point
+- **If/elif/else**: creates child states per branch, merges on exit (union of branch types)
+- **For/while loops**: fixed-point iteration (max 10 iterations until types stabilize)
+- **Match statements**: per-case flow states with pattern-based narrowing
+- **Lambdas**: captures flow state at definition time (not invocation time)
+
+### Type Narrowing
+
+| Pattern | Narrowing Effect |
+|---------|-----------------|
+| `if x is Type:` | `x` narrowed to `Type` in true branch |
+| `if typeof(x) == TYPE_INT:` | `x` narrowed to `int` |
+| Match pattern `Type:` | Variable narrowed to matched type |
+| `assert(x is Type)` | `x` narrowed after assert |
+| `if x != null:` | Eliminates `null` from type |
+| `if is_instance_valid(x):` | Null elimination |
+| `if has_node("Path"):` | Suppresses conditional node access warnings |
+
+### Container Usage Profiling
+
+- Tracks Array/Dictionary operations (`append`, `push_back`, `set`, `get`, etc.)
+- Infers element/key/value types from operations
+- Class-level container profiles (cross-method within same class)
+- Cross-file container analysis
+- Merged profiles (local + class level)
+
+### @onready Variable Handling
+
+- Detects `@onready` decorated variables
+- Tracks `_ready()` initialization
+- Lifecycle method identification (`_ready`, `_process`, `_input`, `_draw`, `_physics_process`, etc.)
+
+---
+
+## 3. Cross-Method Flow Analysis
+
+### Method Safety Analysis (for @onready)
+
+Determines if a method is safe to access @onready variables using fixed-point iteration over the class call graph:
+
+| Safety Level | Meaning |
+|-------------|---------|
+| `Safe` | Lifecycle method or all callers are safe |
+| `Unsafe` | May be called before `_ready()` |
+| `ConditionalSafe` | Requires `is_node_ready()` guard |
+| `Unknown` | Not yet analyzed |
+
+Algorithm:
+1. Lifecycle methods (`_ready`, `_process`, `_input`, `_draw`) > Safe
+2. Fixed-point iteration: if all callers safe > safe; if any caller unsafe > unsafe
+3. After convergence: remaining Unknown > Unsafe (circular dependencies)
+4. Max 100 iterations
+
+### Assignment Path Analysis
+
+- Unconditional assignment detection (all branches assign the variable)
+- Conditional assignment through branches (only some branches assign)
+- Loop-based conditional assignment (loop may not execute)
+- Branch coverage analysis (if/elif/else completeness)
+
+### Call Graph Building
+
+- Track method call relationships within a class
+- Self-call exclusion for safety analysis
+- Used for transitive caller analysis
+
+---
+
+## 4. Union Type Inference
+
+- Tracks all assignment types for `Variant` variables across the method/class
+- Computes union type from assignment history
+- Call site parameter type accumulation — what types are actually passed at each call site
+- Method return union types — union of all return paths
+- Union enrichment with inherited types
+- `GetUnionMemberConfidence(unionType, memberName)` — does the member exist on any type in the union?
+- Variable usage profiles (read/write patterns, assignment count)
+- Union type caching for performance
+
+---
+
+## 5. Duck-Type Inference System
+
+### Constraint Collection
+
+Analyzes how an untyped parameter is used to build structural constraints:
+
+| Usage Pattern | Constraint |
+|--------------|-----------|
+| `param.method()` | Required method |
+| `param.property` | Required property |
+| `param[key]` | Indexable |
+| `for x in param:` | Iterable + element type |
+| `if param is Type:` | Positive type constraint |
+| Match pattern | Type constraint |
+| `assert(param is Type)` | Type constraint |
+| `other_func(param)` | Pass-through (cross-method constraint propagation) |
+
+### Constraint Resolution
+
+1. Query TypesMap (built-in Godot types) for types having all required methods/properties
+2. Query project types (user-defined `class_name` scripts) for matching types
+3. Compute intersection — types that satisfy ALL constraints
+4. `FindDuckTypeMatches(constraints)` > list of concrete matching types
+
+### Confidence Levels
+
+| Level | Meaning | Produces Warning |
+|-------|---------|-----------------|
+| **Strict** | Explicit type annotation or active type guard | No |
+| **Potential** | Duck-typed, but method exists in TypesMap or project types | No |
+| **NameMatch** | Method not found in any known type | Yes (GD7003) |
+
+### How Confidence is Determined
+
+```
+1. Explicit type annotation > Strict
+2. Active type guard (is check) > Strict
+3. Duck-typed, method found in TypesMap/project > Potential (no warning)
+4. Method not found anywhere > NameMatch > GD7003 warning
+```
+
+---
+
+## 6. Signal Analysis
+
+### Signal Expression Typing
+
+| Expression | Return Type |
+|-----------|------------|
+| `emit_signal("name")` | `Error` |
+| `signal.connect(callback)` | `Error` |
+| `signal.disconnect(callback)` | `void` |
+| `signal.is_connected(callback)` | `bool` |
+| `await signal` | Signal parameter type (multi-param > `Array`) |
+
+### Signal Connection Tracking
+
+- **Code connections**: `signal.connect(callback)` calls with receiver resolution
+- **Scene connections**: `[connection]` entries in `.tscn` files
+- **Self-connection resolution**: when `CallbackClassName` is null, falls back to script's `TypeName`
+- Signal parameter type injection for callback inference
+- Connection confidence tracking
+
+### Signal Connection Registry (project-wide)
+
+- Query connections by source signal or target callback
+- Query signal emitters and listeners
+- Dead signal analysis (signals never emitted or connected)
+- Used by find-refs to show signal connection sections
+
+---
+
+## 7. Scene & Node Analysis
+
+### Scene Flow Service
+
+- **Predicted runtime hierarchy**: scene tree prediction from `.tscn` files
+- **CheckNodePath()**: validate `$Path`, `%Unique`, `get_node()` against scene hierarchy
+- **Sub-scene analysis**: recursively resolves instantiated scenes
+- **GetPossibleChildren()**: children of a node in scene
+- **GetScenesThatInstantiate()**: which scenes use this scene as sub-scene
+- **GetInstantiatedScenes()**: which scenes this scene instantiates
+
+### Scene Flow Graph
+
+| Edge Type | Description |
+|----------|------------|
+| `StaticSubScene` | Scene includes another scene as child node |
+| `PreloadInstantiate` | Code `preload("scene.tscn").instantiate()` |
+| `LoadInstantiate` | Code `load("scene.tscn").instantiate()` |
+| `InstantiationReference` | Dynamic instantiation reference |
+
+- Circular scene dependency detection
+- Scene count, edge count metrics
+
+### Node Presence Prediction
+
+| Prediction | Meaning |
+|-----------|---------|
+| `Always` | Node is always present |
+| `MayBeAbsent` | Node may not exist at runtime |
+| `ConditionallyPresent` | Node depends on scene configuration |
+
+- `GD7017` hint when accessing conditionally present nodes
+- `has_node()` guard suppresses the warning
+
+---
+
+## 8. Resource Flow Analysis
+
+### Resource Flow Service
+
+- **FindUnusedResources()** — resources present on disk with no references in code or scenes
+- **FindMissingResources()** — referenced in code/scenes but not found on disk
+- **GetResourcesByCategory()** — filter by resource type
+- **GetResourceUsages()** — where each resource is used (code + scenes)
+- **GetResourcesUsedBy()** — what resources a given script/scene uses
+- **ResolveResourceType()** — determine resource type from path
+
+### Resource Categories
+
+`Texture`, `Audio`, `Font`, `Material`, `Shader`, `Theme`, `StyleBox`, `SpriteFrames`, `Animation`, `TileSet`, `Mesh`, `PackedScene`, `Script`, `Other`
+
+### Resource Flow Graph
+
+- Nodes for each resource in project
+- Edge sources: `CodePreload`, `CodeLoad`, `CodeResourceLoader`, `SceneReference`, `ProjectSettings`
+- Orphan resource detection
+- Cycle detection in resource references
+
+---
+
+## 9. Type Providers
+
+Five-level provider chain, queried in order:
+
+| Priority | Provider | Source |
+|---------|---------|--------|
+| 1 | `GDGodotTypesProvider` | TypesMap — built-in Godot type database (4000+ types) |
+| 2 | `GDProjectTypesProvider` | Project `class_name` declarations from `.gd` files |
+| 3 | `GDAutoloadsProvider` | Autoload singletons from `project.godot` |
+| 4 | `GDSceneTypesProvider` | Scene node types from `.tscn` files |
+| 5 | `DefaultRuntimeProvider` | Fallback |
+
+### GDGodotTypesProvider
+
+- Type existence and info queries
+- Member lookup with inheritance chain traversal
+- `FindTypesWithMethod(name)` — all types having this method (for duck-typing)
+- `FindTypesWithProperty(name)` — all types having this property
+- `IsAssignableTo(source, target)` — type compatibility with inheritance chain
+- Numeric type unification (`int` <> `float`)
+- Cyclic inheritance detection
+
+### GDProjectTypesProvider
+
+- Script class information from `class_name` declarations
+- Method signatures with inferred return types
+- Property type information
+- Thread-safe concurrent inference for parallel analysis
+
+---
+
+## 10. Nullability Analysis
+
+- Potential null detection at specific program locations
+- Enum types — cannot be null
+- `class_name` types — cannot be null at declaration
+- Built-in value types (`int`, `float`, `bool`, `Vector2`, etc.) — cannot be null
+- Inherited property tracking
+- Flow state integration (null checks narrow type, eliminating null from union)
+- Class variable initialization tracking (variable set to `null` and never reassigned)
+- Diagnostics: GD7005-GD7009 for potentially-null access patterns
+
+---
+
+## 11. Symbol Resolution & References
+
+### Symbol Kinds
+
+`Variable`, `Method`, `Signal`, `Constant`, `Enum`, `EnumValue`, `InnerClass`
+
+### Reference Kinds
+
+| Kind | Description |
+|------|------------|
+| `Declaration` | Where the symbol is declared |
+| `Read` | Variable/property read |
+| `Write` | Variable/property assignment |
+| `Call` | Method/function invocation |
+| `Override` | Method override in derived class |
+| `SuperCall` | `super.method()` call to base class |
+| `ContractString` | String literal referencing symbol (`has_method("name")`, `emit_signal("name")`) |
+| `SignalConnection` | `signal.connect(callback)` in code |
+| `SceneSignalConnection` | Signal connection in `.tscn` file |
+| `TypeUsage` | Type reference (in annotation, cast, etc.) |
+
+### Symbol Queries
+
+| Query | Scope |
+|-------|-------|
+| `FindSymbol(name)` | Single file — by name |
+| `FindSymbolInScope(name, node)` | Single file — scope-aware lookup |
+| `GetSymbolAtPosition(line, col)` | Single file — at editor cursor position |
+| `GetSymbolForNode(node)` | Single file — for AST node |
+| `GetReferencesTo(symbol)` | Single file — all references |
+| `GetReferencesInProject(symbol)` | Cross-file — all references across project |
+| `GetMemberAccessesInProject(typeName, memberName)` | Cross-file — member usage tracking |
+| `GetCallSitesForMethod(className, methodName)` | Cross-file — find all callers |
+
+### Symbol Enumeration (all cached)
+
+`Symbols`, `GetMethods()`, `GetVariables()`, `GetSignals()`, `GetConstants()`, `GetEnums()`, `GetInnerClasses()`, `GetSymbolsOfKind(kind)`
+
+---
+
+## 12. Inheritance & Polymorphism
+
+- Inheritance chain traversal (`extends` keyword)
+- Cyclic inheritance detection (visited HashSet)
+- Member resolution across full type hierarchy
+- `IsAssignableTo(source, target)` — type compatibility through inheritance
+- `GetBaseType(typeName)` — base class resolution
+- Override detection (`GDSymbolReferenceKind.Override`)
+- Super call detection (`GDSymbolReferenceKind.SuperCall`)
+- Base member lookup across hierarchy
+- Abstract class support (GD8xxx diagnostics)
+- Static method validation (GD9xxx diagnostics)
+
+---
+
+## 13. Lambda & Callable Inference
+
+### Lambda Type Service
+
+- Lambda parameter inference from call sites (what types are passed to the lambda)
+- Inter-procedural call site collection
+- Lambda capture flow analysis (captures definition-time types, not invocation-time)
+- Call site accumulation across project
+
+### Callable Call Site Registry
+
+- Lambda definition registration and tracking
+- Method reference tracking (bound callables)
+- `.call()` / `.callv()` call site tracking
+- Variable-to-call-site mapping
+- Argument type collection from all call sites
+
+---
+
+## 14. Dependency Analysis
+
+### GDDependencyService
+
+- Type dependency graph — which types depend on which
+- Circular dependency detection (Tarjan's SCC algorithm)
+- Transitive dependencies — all indirect dependencies
+- `extends` / `preload` / `load` tracking
+- Topological sort with cycle awareness
+
+### Incremental Invalidation
+
+- File-level dependency tracking
+- Cascade invalidation for dependent files (when file A changes, all files depending on A are invalidated)
+
+---
+
+## 15. Dead Code Detection
+
+### GDDeadCodeService
+
+| Category | Detection Logic |
+|----------|----------------|
+| Unused variables | Class and local variables with no reads |
+| Unused functions | Methods with no callers (cross-file) |
+| Unused signals | Signals with no emits or connections |
+| Unused parameters | Parameters never used in method body |
+| Unreachable code | Code after `return`/`break`/`continue` |
+| Unused constants | Constants with no references |
+| Unused enum values | Enum members with no usage |
+| Unused inner classes | Inner classes with no instantiation |
+
+- Cross-file analysis via project model
+- Autoload awareness — symbols may be referenced by autoload name externally
+- Underscore prefix convention (`_var`) — intentionally unused, no warning
+
+---
+
+## 16. Code Metrics
+
+### Per-File Metrics
+
+- Total / code / comment / blank lines
+- Method count, signal count, variable count, constant count
+
+### Per-Method Metrics
+
+| Metric | Description |
+|--------|------------|
+| Cyclomatic complexity | Decision points: `if`, `elif`, `while`, `for`, `and`, `or`, ternary, `match` |
+| Cognitive complexity | Nesting-weighted complexity (deeper nesting = higher weight) |
+| Nesting depth | Maximum nesting level in method |
+| Maintainability Index | Composite: lines x complexity x cognitive |
+
+### Project-Wide Aggregation
+
+- Total lines of code across all files
+- Method/class/signal counts
+- Average complexity and maintainability
+- Per-file breakdown
+- Scene metrics: total scenes, sub-scenes, code instantiations
+- Resource metrics: totals by category, unused count, missing count
+- Signal connection counts: from code, from scenes
+
+---
+
+## 17. Type Coverage
+
+### GDTypeCoverageService
+
+- Percentage of variables with explicit type annotations per file
+- Percentage of function parameters with type annotations
+- Percentage of return types declared
+- Missing type annotations list per file
+- Type annotation recommendations
+- Per-file and project-wide reports
+
+---
+
+## 18. Duplicate Code Detection
+
+### GDDuplicateDetectionService
+
+- **Granularity**: method-level or block-level
+- **Similarity detection**: token-based comparison with normalization
+- **Normalization options**: identifiers (rename to placeholders), literals (replace with constants)
+- **Configurable thresholds**: minimum tokens, minimum lines, minimum instances
+- **Similarity scores** per group
+- **Suggested refactorings**: ExtractMethod, ExtractToBase, CreateUtilityFunc
+
+---
+
+## 19. Security Scanning
+
+### GDSecurityScanningService
+
+| Category | Examples |
+|----------|---------|
+| Hardcoded secrets | String literals matching password/key/token patterns |
+| Unsafe patterns | Known dangerous code patterns |
+| Path traversal | Unsafe file path operations with user input |
+| Insecure network | Network operations without validation |
+
+- Severity levels: Low, Medium, High, Critical
+- File location with line number
+- Message and recommendations per finding
+
+---
+
+## 20. Semantic Validator — Diagnostic Codes
+
+### GD1xxx: Syntax Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD1001 | InvalidToken | Error | Invalid token during parsing |
+| GD1002 | MissingSemicolon | Error | Required semicolon missing |
+| GD1003 | UnexpectedToken | Error | Unexpected token encountered |
+| GD1004 | MissingColon | Error | Required colon missing |
+| GD1005 | MissingBracket | Error | Required bracket missing |
+| GD1006 | InvalidNotKeywordUsage | Error | `not` only valid before `in` (as `not in`) |
+
+### GD2xxx: Scope Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD2001 | UndefinedVariable | Error | Variable used but not defined |
+| GD2002 | UndefinedFunction | Error | Function called but not defined |
+| GD2003 | DuplicateDeclaration | Error | Symbol declared more than once in same scope |
+| GD2004 | VariableUsedBeforeDeclaration | Error | Variable used before declaration |
+| GD2005 | UndefinedSignal | Error | Signal referenced but not defined |
+| GD2006 | UndefinedEnumValue | Error | Enum value referenced but not defined |
+
+### GD3xxx: Type Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD3001 | TypeMismatch | Warning | Types incompatible in operation |
+| GD3002 | InvalidOperandType | Error | Invalid operand type for operator |
+| GD3003 | InvalidAssignment | Warning | Cannot assign value of one type to another |
+| GD3004 | TypeAnnotationMismatch | Warning | Type annotation doesn't match value |
+| GD3005 | UnknownBaseType | Warning | Unknown type in `extends` clause |
+| GD3006 | UnknownType | Warning | Unknown type in type annotation |
+| GD3007 | IncompatibleReturnType | Warning | Return type doesn't match declared type |
+| GD3008 | MemberNotAccessible | Error | Cannot access member on type |
+| GD3009 | PropertyNotFound | Error | Property not found on type |
+| GD3010 | ArgumentTypeMismatch | Warning | Argument type mismatch in function call |
+| GD3011 | ImpossibleTypeAccess | Error | Member access on type excluded by flow analysis |
+| GD3012 | TypeAnnotationRecommended | Hint | Recommendation to add type annotation |
+| GD3013 | IndexerKeyTypeMismatch | Error | Wrong key type for indexer (`arr["str"]` where `int` expected) |
+| GD3014 | NotIndexable | Error | Indexer on non-indexable type (`int[0]`) |
+| GD3015 | IndexOutOfRange | Warning | Static index out of range |
+| GD3016 | WrongGenericParameterCount | Error | Wrong number of generic type parameters |
+| GD3017 | InvalidGenericArgument | Error | Unknown type as generic argument |
+| GD3018 | DictionaryKeyNotHashable | Error | Dictionary key type not hashable (`Dictionary[Array, int]`) |
+| GD3019 | ComparisonWithNull | Error | Comparison operator (`<`, `>`, `<=`, `>=`) with null |
+| GD3020 | ComparisonWithPotentiallyNull | Warning | Comparison with potentially null variable |
+| GD3021 | IncompatibleComparisonTypes | Error | Comparison with incompatible types (`"str" < 5`) |
+
+### GD4xxx: Call Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD4001 | WrongArgumentCount | Error | Wrong number of arguments in call |
+| GD4002 | MethodNotFound | Error | Method not found on type |
+| GD4003 | InvalidSignalConnection | Error | Signal connection has wrong parameters |
+| GD4004 | NotCallable | Error | Calling a non-callable expression |
+| GD4005 | EmitSignalWrongArgCount | Error | `emit_signal` with wrong argument count |
+| GD4006 | UndefinedSignalEmit | Error | Signal not found for `emit_signal` |
+| GD4007 | ConnectCallbackMismatch | Error | `connect` callback has wrong signature |
+| GD4008 | ResourceNotFound | Warning | Resource path in `load`/`preload` doesn't exist |
+| GD4009 | EmitSignalTypeMismatch | Warning | `emit_signal` argument type mismatch with signal parameter |
+| GD4010 | ConnectCallbackTypeMismatch | Warning | `connect` callback signature doesn't match signal |
+| GD4011 | InvalidNodePath | Warning | `$Path` or `get_node("Path")` not found in any scene using this script |
+| GD4012 | InvalidUniqueNode | Warning | `%Name` not found as unique node in any scene using this script |
+
+### GD5xxx: Control Flow Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD5001 | BreakOutsideLoop | Error | `break` outside of loop |
+| GD5002 | ContinueOutsideLoop | Error | `continue` outside of loop |
+| GD5003 | ReturnOutsideFunction | Error | `return` outside of function |
+| GD5004 | UnreachableCode | Warning | Code after `return`/`break`/`continue` |
+| GD5005 | YieldOutsideFunction | Error | `yield` outside of function |
+| GD5006 | AwaitOutsideFunction | Error | `await` outside of function |
+| GD5007 | AwaitOnNonAwaitable | Warning | `await` on non-signal/non-coroutine |
+| GD5008 | SuperOutsideMethod | Error | `super` outside of method |
+| GD5009 | SuperInStaticMethod | Error | `super` in static method |
+| GD5010 | ConstantReassignment | Error | Assignment to constant variable |
+
+### GD6xxx: Indentation Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD6001 | InconsistentIndentation | Error | Mixing tabs and spaces |
+| GD6002 | UnexpectedIndent | Error | Indentation increased unexpectedly |
+| GD6003 | ExpectedIndent | Error | Expected indentation but none found |
+| GD6004 | UnexpectedDedent | Error | Indentation decreased unexpectedly |
+| GD6005 | IndentationMismatch | Error | Indentation not consistent with previous levels |
+
+### GD7xxx: Duck Typing / Nullable / Scene
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD7001 | UnguardedMethodAccess | Warning | Method on untyped variable without guard |
+| GD7002 | UnguardedPropertyAccess | Warning | Property on untyped variable without guard |
+| GD7003 | UnguardedMethodCall | Warning | Method call on untyped variable — method not found in TypesMap |
+| GD7004 | MemberNotGuaranteed | Warning | Member not on any possible type in union |
+| GD7005 | PotentiallyNullAccess | Warning | Member access on potentially null variable |
+| GD7006 | PotentiallyNullIndexer | Warning | Indexer on potentially null variable |
+| GD7007 | PotentiallyNullMethodCall | Warning | Method call on potentially null variable |
+| GD7008 | ClassVariableMayBeNull | Warning | Class variable initialized to null, not reassigned |
+| GD7009 | NullableTypeNotChecked | Warning | Union type containing null used without null check |
+| GD7010 | RedundantTypeGuard | Hint | Type guard redundant — variable already has the type |
+| GD7011 | RedundantNarrowedTypeGuard | Hint | Type guard redundant — already narrowed |
+| GD7012 | RedundantHasMethodCheck | Hint | `has_method`/`has`/`has_signal` redundant — type is known |
+| GD7013 | RedundantNullCheck | Hint | Null check redundant — type cannot be null |
+| GD7014 | RedundantTruthinessCheck | Hint | Truthiness check redundant — type cannot be falsy |
+| GD7015 | DynamicMethodNotFound | Warning | Method in `call()`/`callv()` not found on known type |
+| GD7016 | DynamicPropertyNotFound | Warning | Property in `get()`/`set()` not found on known type |
+| GD7017 | ConditionalNodeAccess | Hint | Node may be absent — access without null check |
+| GD7018 | NodeAccessBeforeReady | Warning | `$Node` or `get_node()` in class initializer without `@onready` |
+
+### GD8xxx: Abstract Class Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD8001 | AbstractMethodHasBody | Error | Abstract method has implementation body |
+| GD8002 | ClassNotAbstract | Error | Class has abstract methods but not marked `@abstract` |
+| GD8003 | AbstractMethodNotImplemented | Error | Non-abstract class doesn't implement inherited abstract method |
+| GD8004 | SuperInAbstractMethod | Error | `super()` in abstract method |
+| GD8005 | AbstractClassInstantiation | Error | Cannot instantiate abstract class |
+
+### GD9xxx: Static Method Errors
+
+| Code | Name | Severity | Description |
+|------|------|----------|-------------|
+| GD9001 | InstanceMethodCalledAsStatic | Error | Instance method called on class name |
+| GD9002 | StaticMethodCalledOnInstance | Warning | Static method called on instance |
+
+### Validation Subsystems
+
+| Validator | Diagnostics | Scope |
+|-----------|------------|-------|
+| GDSyntaxValidator | GD1xxx | Token-level syntax |
+| GDScopeValidator | GD2xxx, GD3005-3006, GD5010 | Scope and declaration |
+| GDControlFlowValidator | GD5001-5009 | Control flow structure |
+| GDIndentationValidator | GD6xxx | Indentation |
+| GDAbstractValidator | GD8xxx | Abstract classes |
+| GDTypeValidator | GD3001-3004, GD3007, GD3019-3021, GD4004 | Type compatibility |
+| GDMemberAccessValidator | GD3008-3009, GD3011, GD7001-7004, GD9001-9002 | Member resolution + duck typing |
+| GDArgumentTypeValidator | GD3010 | Call argument types |
+| GDIndexerValidator | GD3013-3015 | Indexer key types |
+| GDGenericTypeValidator | GD3016-3018 | Generic type parameters |
+| GDSemanticSignalValidator | GD4009-4010 | Signal parameter types |
+| GDNullableAccessValidator | GD7005-7009, GD7017 | Null access + conditional nodes |
+| GDRedundantGuardValidator | GD7010-7014 | Redundant type/null guards |
+| GDDynamicCallValidator | GD7015-7016 | Dynamic `call()`/`get()`/`set()` |
+| GDSceneNodeValidator | GD4011-4012 | Node paths against scene data |
+| GDNodeLifecycleValidator | GD7018 | Node access lifecycle |
+
+---
+
+## 21. Linter Rules
+
+### Naming Rules
+
+| Code | Rule | Default | Severity | Description | Config |
+|------|------|---------|----------|-------------|--------|
+| GDL001 | ClassNameCase | On | Warning | Class names should use PascalCase | `ClassNameCase` (default: PascalCase) |
+| GDL002 | FunctionNameCase | On | Warning | Function names should use snake_case (skips virtual methods) | `FunctionNameCase` (default: SnakeCase) |
+| GDL003 | VariableNameCase | On | Warning | Variable names should use snake_case | `VariableNameCase` (default: SnakeCase) |
+| GDL004 | ConstantNameCase | On | Warning | Constants should use SCREAMING_SNAKE_CASE | `ConstantNameCase` (default: ScreamingSnakeCase) |
+| GDL005 | SignalNameCase | On | Warning | Signal names should use snake_case | `SignalNameCase` (default: SnakeCase) |
+| GDL006 | EnumNameCase | On | Warning | Enum names should use PascalCase | `EnumNameCase` (default: PascalCase) |
+| GDL007 | EnumValueCase | On | Warning | Enum values should use SCREAMING_SNAKE_CASE | `EnumValueCase` (default: ScreamingSnakeCase) |
+| GDL008 | PrivatePrefix | Off | Info | Private members should be prefixed with `_` | `RequireUnderscoreForPrivate` (default: false) |
+| GDL009 | InnerClassNameCase | On | Warning | Inner class names should use PascalCase (allows `_PrivateName`) | `InnerClassNameCase` (default: PascalCase) |
+
+### Style Rules
+
+| Code | Rule | Default | Severity | Description | Config |
+|------|------|---------|----------|-------------|--------|
+| GDL101 | LineLength | On | Warning | Maximum line length | `MaxLineLength` (default: 100) |
+| GDL102 | MaxFileLines | Off | Warning | Maximum file line count | `MaxFileLines` (default: 1000) |
+| GDL216 | NoElifReturn | Off | Warning | Unnecessary `elif` after `return` | — |
+| GDL217 | NoElseReturn | Off | Warning | Unnecessary `else` after `return` | — |
+| GDL233 | NoLonelyIf | Off | Info | `if` is the only statement in `else` — use `elif` | `WarnNoLonelyIf` (default: false) |
+| GDL251 | UnnecessaryPass | Off | Info | Remove unnecessary `pass` statements | — |
+| GDL301 | MemberOrdering | Off | Info | Class members should follow standard ordering | `EnforceMemberOrdering` (default: false) |
+| GDL302 | TrailingComma | Off | Info | Enforce trailing comma in multiline arrays/dicts | `RequireTrailingComma` (default: false) |
+
+### Best Practices Rules
+
+| Code | Rule | Default | Severity | Description | Config |
+|------|------|---------|----------|-------------|--------|
+| GDL201 | UnusedVariable | On | Warning | Unused local variables (skip `_` prefixed) | `WarnUnusedVariables` (default: true) |
+| GDL202 | UnusedParameter | On | Info | Unused function parameters (skip `_` prefixed) | `WarnUnusedParameters` (default: false) |
+| GDL203 | EmptyFunction | On | Info | Empty or pass-only functions (skips virtual methods) | `WarnEmptyFunctions` (default: true) |
+| GDL204 | TypeHint | Off | Hint | Suggest adding type hints | `SuggestTypeHints` (default: false) |
+| GDL205 | MaxParameters | On | Warning | Too many function parameters | `MaxParameters` (default: 5) |
+| GDL206 | MaxFunctionLength | On | Warning | Function too long (statement count) | `MaxFunctionLength` (default: 50) |
+| GDL207 | UnusedSignal | On | Info | Signal declared but never emitted | `WarnUnusedSignals` (default: true) |
+| GDL208 | CyclomaticComplexity | Off | Warning | Function complexity too high | `MaxCyclomaticComplexity` (default: 10) |
+| GDL209 | MagicNumber | Off | Info | Magic numbers should be named constants | `AllowedMagicNumbers` (default: 0,1,-1,2,0.0,1.0,0.5,-1.0) |
+| GDL210 | DeadCode | On | Warning | Unreachable code after return/break/continue | — |
+| GDL211 | VariableShadowing | On | Warning | Local variable shadows class variable | `WarnVariableShadowing` (default: true) |
+| GDL212 | AwaitInLoop | Off | Warning | `await` inside loop body | — |
+| GDL213 | SelfComparison | On | Warning | Comparing value with itself (`x == x`) | — |
+| GDL214 | DuplicateDictKey | On | Warning | Duplicate dictionary keys | — |
+| GDL215 | StrictTyping | Off | Warning | Require explicit type hints | Per-element config |
+| GDL218 | PrivateMethodCall | Off | Warning | Accessing private method from outside class | — |
+| GDL219 | DuplicatedLoad | On | Warning | Same resource loaded multiple times | — |
+| GDL224 | ExpressionNotAssigned | Off | Warning | Expression result not used | `WarnExpressionNotAssigned` (default: false) |
+| GDL230 | NoSelfAssign | On | Warning | Self-assignment (`x = x`) | — |
+| GDL231 | UselessAssignment | Off | Warning | Assigned value never read before reassignment | `WarnUselessAssignment` (default: false) |
+| GDL234 | ConsistentReturn | Off | Warning | Inconsistent return statements in function | `WarnInconsistentReturn` (default: false) |
+| GDL235 | MissingReturn | Off | Warning | Function with return type must return in all paths | `WarnMissingReturn` (default: false) |
+| GDL237 | CommentedCode | Off | Info | Commented-out code should be removed | `WarnCommentedCode` (default: false) |
+| GDL238 | DebugPrint | Off | Warning | Debug `print` statements | `WarnDebugPrint` (default: false) |
+| GDL240 | AllocationInLoop | Off | Warning | Object allocation inside loop body | — |
+| GDL241 | ProcessGetNode | Off | Warning | `get_node()` in `_process`/`_physics_process` | — |
+| GDL242 | StringConcatLoop | Off | Warning | String concatenation in loop (use Array + join) | — |
+| GDL245 | OrphanNode | Off | Warning | Nodes created but never added to tree | — |
+| GDL246 | InvalidInputAction | Off | Warning | Invalid input action name | — |
+| GDL250 | UninitializedVariable | Off | Warning | Variable may be used before initialization | `WarnUninitializedVariable` (default: false) |
+| GDL252 | UnusedFunction | Off | Warning | Private function never called | `WarnUnusedFunctions` (default: false) |
+
+### Complexity Rules
+
+| Code | Rule | Default | Severity | Description | Config |
+|------|------|---------|----------|-------------|--------|
+| GDL222 | MaxPublicMethods | Off | Warning | Too many public methods in class | `MaxPublicMethods` (default: 20) |
+| GDL223 | MaxReturns | Off | Warning | Too many return statements in function | `MaxReturns` (default: 6) |
+| GDL225 | MaxNestingDepth | Off | Warning | Nesting depth too high | `MaxNestingDepth` (default: 4) |
+| GDL226 | MaxLocalVariables | Off | Warning | Too many local variables in function | `MaxLocalVariables` (default: 15) |
+| GDL227 | MaxClassVariables | Off | Warning | Too many class member variables | `MaxClassVariables` (default: 20) |
+| GDL228 | MaxBranches | Off | Warning | Too many branches in function | `MaxBranches` (default: 12) |
+| GDL229 | MaxBooleanExpressions | Off | Warning | Too many boolean operators in condition | `MaxBooleanExpressions` (default: 5) |
+| GDL232 | MaxInnerClasses | Off | Warning | Too many inner classes in file | `MaxInnerClasses` (default: 5) |
+| GDL236 | GodClass | Off | Warning | Class has too many responsibilities | `GodClassMaxVariables` (15), `GodClassMaxMethods` (20), `GodClassMaxLines` (500) |
+
+### Formatting Rules
+
+| Code | Rule | Default | Severity | Description | Config |
+|------|------|---------|----------|-------------|--------|
+| GDL501 | IndentationConsistency | On | Warning | Consistent tabs vs spaces | `IndentationStyle` (default: Tabs), `TabWidth` (default: 4) |
+| GDL502 | TrailingWhitespace | On | Hint | Remove trailing whitespace | `CheckTrailingWhitespace` (default: true) |
+| GDL503 | TrailingNewline | On | Hint | File ends with exactly one newline | `CheckTrailingNewline` (default: true) |
+| GDL510 | SpaceAroundOperators | Off | Hint | Single space around binary operators | `CheckSpaceAroundOperators` (default: false) |
+| GDL511 | SpaceAfterComma | Off | Hint | Space after commas | `CheckSpaceAfterComma` (default: false) |
+| GDL513 | EmptyLines | Off | Hint | Consistent spacing between functions | `EmptyLinesBetweenFunctions` (default: 2), `MaxConsecutiveEmptyLines` (default: 3) |
+
+### Naming Case Options
+
+All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `camelCase`, `Any`
+
+---
+
+## 22. Refactoring Services (17)
+
+| Service | Scope | Description |
+|---------|-------|-------------|
+| GDRenameService | Cross-file | Symbol rename with conflict detection, Strict/Potential confidence |
+| GDFindReferencesService | Cross-file | Find all references categorized by confidence and kind |
+| GDGoToDefinitionService | Single-file | Position > declaration location |
+| GDAddTypeAnnotationsService | Single-file | Add type annotations based on inference (`PlanFile()` only) |
+| GDAddTypeAnnotationService | Single-file | Add single type annotation |
+| GDReorderMembersService | Single-file | Reorder class members by convention (`PlanFile()` only) |
+| GDExtractMethodService | Single-file | Extract selected statements into new method |
+| GDExtractConstantService | Single-file | Extract expression into named constant |
+| GDExtractVariableService | Single-file | Extract expression into local variable |
+| GDGenerateGetterSetterService | Single-file | Generate get/set property accessors |
+| GDGenerateOnreadyService | Single-file | Generate `@onready` variable |
+| GDInvertConditionService | Single-file | Negate a condition expression |
+| GDConvertForToWhileService | Single-file | Convert `for` loop to `while` loop |
+| GDSurroundWithService | Single-file | Wrap selection with `if`/`for`/`while`/`try` |
+| GDRemoveCommentsService | Single-file | Strip comments from code |
+| GDSnippetService | Single-file | Code snippet templates |
+| GDFormatCodeService | Single-file | Code formatting |
+
+### Confidence Modes (for rename)
+
+| Mode | Description | Available |
+|------|-------------|-----------|
+| Strict | Explicit type annotation — provably safe | Base (free) |
+| Potential | Duck-typed, method found in TypesMap | Pro |
+| NameMatch | Heuristic, name-based matching | Pro |
+
+---
+
+## 23. IDE Handlers
+
+### Base Handlers (12)
+
+| Handler | Purpose |
+|---------|---------|
+| RenameHandler | Symbol rename |
+| CompletionHandler | Code completion suggestions |
+| FindRefsHandler | Find all references |
+| DiagnosticsHandler | Validation + linting diagnostics |
+| SymbolsHandler | Document symbol outline |
+| GoToDefHandler | Go to definition |
+| FormatHandler | Code formatting |
+| HoverHandler | Hover information (type, docs) |
+| CodeActionHandler | Quick fixes and refactorings |
+| SignatureHelpHandler | Function signature help |
+| InlayHintHandler | Inline type hints |
+| TypeFlowHandler | Type flow visualization |
+
+### Pro Handlers (3)
+
+| Handler | Purpose |
+|---------|---------|
+| ProRenameHandler | Rename with Potential/NameMatch confidence |
+| ProBatchAddTypesHandler | Project-wide type annotation |
+| ProBatchReorderHandler | Project-wide member reordering |
+
+---
+
+## 24. CLI Commands
+
+### Base Commands (14)
+
+| Command | Description |
+|---------|-------------|
+| `analyze` | Project-wide analysis (validate + lint), grouped diagnostics output |
+| `check` | Quick diagnostic summary with `--fail-on` CI support |
+| `lint` | Style checking with all linting rules |
+| `validate` | Syntax/scope/type validation (GDxxxx diagnostics) |
+| `format` | Code formatting (indentation, line wrapping, blank lines) |
+| `symbols` | Extract document symbols (methods, variables, signals, constants) |
+| `find-refs` | Find all references to a symbol (cross-file, position-based, `--explain`) |
+| `rename` | Safe symbol rename (`--dry-run`, `--diff`, `--apply`) |
+| `parse` | AST debug output |
+| `extract-style` | Detect formatting style from existing code |
+| `stats` | Project statistics (scenes, resources, signals, ANSI output) |
+| `deps` | Dependency graph visualization (ANSI output) |
+| `metrics` | Code metrics (complexity, maintainability, scene/resource flow) |
+| `init` | Project initialization |
+
+### Key Options
+
+| Option | Command | Description |
+|--------|---------|-------------|
+| `--explain` | find-refs | Show per-reference evidence chains |
+| `--dry-run` | rename | Preview changes without applying |
+| `--diff` | rename | Show unified diff of changes |
+| `--apply` | rename | Apply Strict edits |
+| `--fail-on` | check | CI exit code control (error/warning/hint) |
+| `--format text\|json` | all | Output format |
+| `--file` | find-refs | Scope to specific file |
+| `--line` / `--column` | find-refs | Position-based symbol lookup |
+| `--no-unrelated` | find-refs | Hide same-name different-symbol section |
+
+### Exit Codes
+
+| Code | Constant | Meaning |
+|------|----------|---------|
+| 0 | Success | No issues |
+| 1 | WarningsOrHints | Warnings or hints found |
+| 2 | Errors | Errors found |
+| 3 | Fatal | Project not found, configuration error, unrecoverable exception |
+
+---
+
+## 25. Suppression Syntax
+
+```gdscript
+# Suppress single diagnostic
+var x = unsafe_call()  # gd:ignore = GD7003
+
+# Suppress multiple codes
+var y = problematic()  # gd:ignore = GD3001, GD3004
+
+# Suppress by prefix (all GD7xxx)
+var z = dynamic_thing()  # gd:ignore = GD7
+
+# Linter suppression
+# gdlint:ignore-next-line
+call_unknown()
+
+# Linter block suppression
+# gdlint:disable GDL001
+# ... code ...
+# gdlint:enable GDL001
+```
+
+---
+
+## 26. Known Limitations
+
+1. **Nested generics** — limited support for `Array[Array[int]]`
+2. **Cyclic inheritance** — detected and reported, falls back to null
+3. **MaxInferenceDepth = 50** — deep expression chains fall back to `Variant`
+4. **Lambda captures** — use definition-time types, not invocation-time
+5. **Self-referential methods** — get `Variant` during inference cycle
+6. **Generic variance** — no covariance/contravariance support
+7. **Intersection types** — no union/intersection type compatibility validation
+8. **Cross-file inference** — requires project-level model (`GDProjectSemanticModel`)
+9. **Lambda body type checking** — limited inside lambda bodies
+10. **Duck-type heuristics** — GD7xxx warnings may have false positives for highly dynamic code
+
+### Cycle Protection
+
+| Component | Guard Mechanism | Limit |
+|-----------|----------------|-------|
+| GDSemanticModel | `_expressionTypeInProgress` HashSet | MaxDepth = 50 |
+| GDSemanticReferenceCollector | `_recordingTypes` HashSet | — |
+| GDFlowAnalyzer | Fixed-point iteration | 10 iterations |
+| GDCrossMethodFlowAnalyzer | Fixed-point iteration | 100 iterations |
+| GDInferenceCycleDetector | Tarjan's SCC algorithm | — |
+| GDGodotTypesProvider | `visited` HashSet per query | — |
+| GDProjectTypesProvider | ConcurrentDictionary + lock | — |
+
+---
+
+## Summary
+
+| Category | Count |
+|----------|-------|
+| Diagnostic codes (GDxxxx) | 85 |
+| Linting rules (GDLxxx) | 57 |
+| Refactoring services | 17 |
+| IDE handlers (base) | 12 |
+| IDE handlers (pro) | 3 |
+| CLI commands (base) | 14 |
+| Type providers | 5 |
+| Dead code categories | 8 |
+| Resource categories | 14 |
+| Verified diagnostics (TDD) | 1,065 |
+| Automated tests | 5,000+ |
+
+
+## Symbol resolution and indexing
+
+GDShrapt maintains a cross-file index that supports:
+- Definitions and declarations (functions, methods, variables, signals, constants)
+- Reads/writes and call sites
+- Inheritance overrides and `super.*` calls
+- Scene references (e.g. `.tscn` signal connections)
+- Contract strings (e.g. `has_method("...")`) as a separate category
+
+This is the foundation for:
+- `find-refs` output grouping (definition / overrides / potential / signals / contract strings / unrelated)
+- `rename` planning and confidence classification
+
+## Scene awareness
+
+Scene parsing contributes semantic facts that are hard to recover from scripts alone:
+- `method="..."` in `.tscn` signal connections (rename-relevant)
+- Node types when resolvable
+- Runtime constraints that improve proofs (e.g., collision layer/mask filtering in the demo project)
+
+## Refactoring engine
+
+Refactorings are planned before they are applied:
+- Produces a report + diff (`--diff`) prior to changing any files
+- Classifies edits by confidence:
+  - Strict (auto-applied with `--apply`)
+  - Potential / Name-match (preview-only unless explicitly requested)
+  - Contract strings (preview-only by default; apply with `--include-contract-strings`)
+- Can emit **per-edit proof** with `--explain`
+
+Primary refactoring today:
+- **Project-wide rename** (core alpha focus)
+
+Additional refactoring capabilities may exist behind commands but can be considered experimental until documented in releases.
+
+## Diagnostics (validate/lint/format)
+
+- `validate`: syntax + semantic validation
+- `lint`: style rules and naming conventions (preset/rules/categories)
+- `format`: automatic formatting aligned with extracted style
+
+## Tooling surfaces (CLI/LSP/Plugin)
+
+All surfaces consume the same semantic engine:
+
+- **CLI**: automation / CI workflows (`analyze`, `check`, `rename`, `find-refs`, ...)
+- **LSP**: editor navigation + rename + diagnostics using the same semantics
+- **Godot Plugin**: the same capabilities inside the editor UX
