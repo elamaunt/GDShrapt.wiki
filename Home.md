@@ -43,35 +43,6 @@ The rest of this wiki focuses on the **semantic core model**, because it defines
 
 ---
 
-## Who This Wiki Is For
-
-### Users
-Learn how to run safe renames and interpret confidence output.
-
-Start with:
-1. [Rename Safety Model](https://github.com/elamaunt/GDShrapt/wiki/1.-Rename-Safety-Model)
-2. [CLI Output Legend](https://github.com/elamaunt/GDShrapt/wiki/2.-CLI-Output-Legend)
-3. [CI Usage Guide](https://github.com/elamaunt/GDShrapt/wiki/3.-CI-Usage-Guide)
-
-### Tool Integrators (LSP / Plugin authors)
-Learn how to consume semantic data and confidence tiers.
-
-Start with:
-1. [Semantic Types](https://github.com/elamaunt/GDShrapt/wiki/Semantic-Types)  
-2. [Provenance](https://github.com/elamaunt/GDShrapt/wiki/Provenance)  
-3. [Rename Safety Model](https://github.com/elamaunt/GDShrapt/wiki/1.-Rename-Safety-Model)  
-
-### Contributors
-Understand how the semantic pipeline works.
-
-Read in order:
-1. [Semantic Types](https://github.com/elamaunt/GDShrapt/wiki/Semantic-Types)  
-2. [Provenance](https://github.com/elamaunt/GDShrapt/wiki/Provenance)  
-3. [Confidence Levels](https://github.com/elamaunt/GDShrapt/wiki/Confidence-Levels)  
-4. [Rename Safety Model](https://github.com/elamaunt/GDShrapt/wiki/1.-Rename-Safety-Model)  
-
----
-
 ## Core Concepts
 
 GDShrapt safety is based on three pillars:
