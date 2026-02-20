@@ -96,6 +96,29 @@ The engine infers types for every GDScript expression:
 - Thread-safe inference with `ConcurrentDictionary` for parallel project analysis
 - Double-check pattern for race protection between threads
 
+### Method Return Analysis (Public API)
+
+`GDSemanticModel.AnalyzeMethodReturns(method)` and `IGDTypeSystem.AnalyzeMethodReturns(method)` expose return-path analysis:
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `DeclaredReturnType` | `GDSemanticType?` | Declared return type from `->` annotation |
+| `ReturnPaths` | `IReadOnlyList<GDReturnPathInfo>` | All return paths with line, type, branch context |
+| `HasImplicitReturn` | `bool` | Any path is a fallthrough (no explicit `return`) |
+| `HasInconsistentTypes` | `bool` | 2+ paths return incompatible types |
+| `ReturnUnionType` | `GDUnionType` | Union of all return types |
+
+Used by `GDReturnConsistencyValidator` (GD3023, GD3024) and available to external consumers for custom analysis.
+
+### Argument Provenance Tracing
+
+`GDProvenanceTracer` traces argument type origins through call sites, signal connections, and container usage:
+
+- Follows variable assignments through call chains (max depth = 3)
+- Resolves for-loop variable types from container element types
+- Tracks signal connection parameter injection
+- Builds recursive `GDCallSiteProvenanceEntry` chains for add-types inference
+
 ### Generic Type Inference
 
 - `Array[T]` — element type extraction and validation
@@ -374,6 +397,54 @@ Five-level provider chain, queried in order:
 
 ---
 
+## 10a. Type Annotation Analysis
+
+Leverages provenance data from the type inference engine to validate, recommend, and lint type annotations.
+
+### Annotation Quality Diagnostics
+
+| Diagnostic | Fires When | Uses |
+|-----------|-----------|------|
+| GD3022 AnnotationWiderThanInferred | `var enemy: Node = Sprite2D.new()` | `IsAssignableTo()` on inferred vs declared |
+| GD3023 InconsistentReturnTypes | `return 5` in one branch, `return "x"` in another | `AnalyzeMethodReturns()` |
+| GD3024 MissingReturnInBranch | `-> int` function has implicit fallthrough path | `AnalyzeMethodReturns()` + `HasImplicitReturn` |
+| GD3025 ContainerMissingSpecialization | `var scores: Array = []` with `append(10)` usage | `GetContainerElementType()` |
+| GD7019 TypeWideningAssignment | `sprite = get_node("X")` widens `Sprite2D` to `Node` | `GetFlowVariableType()` + `GetType()` |
+| GD7020 CallSiteParameterTypeConsensus | All callers pass `int` for untyped `amount` param | `InferParameterType()` |
+| GD7021 UntypedContainerElementAccess | For-loop over `Array` with `.position` on elements | `GetContainerElementType()` |
+| GD7022 RedundantAnnotation | `var x: int = 5` — obvious from literal | Literal type matching |
+
+### Configuration
+
+All validators are individually toggleable via `GDSemanticValidatorOptions`:
+
+| Option | Default | Diagnostics |
+|--------|---------|-------------|
+| `CheckReturnConsistency` | On | GD3023, GD3024 |
+| `CheckAnnotationNarrowing` | On | GD3022 |
+| `CheckContainerSpecialization` | On | GD3025 |
+| `CheckTypeWidening` | On | GD7019 |
+| `CheckParameterTypeHints` | Off | GD7020 |
+| `CheckUntypedContainerAccess` | Off | GD7021 |
+| `CheckRedundantAnnotations` | Off | GD7022 |
+
+GD7020, GD7021, GD7022 are off by default — noisy for codebases that don't use annotations.
+
+Severity is configurable for hint-level diagnostics:
+- `AnnotationNarrowingSeverity` (default: Hint)
+- `ContainerSpecializationSeverity` (default: Hint)
+- `ParameterTypeHintSeverity` (default: Hint)
+
+### False Positive Guards
+
+- Null initializers (`var x: Node = null`) — standard pattern, not "wider than null"
+- Numeric conversions (`int` ↔ `float`) — implicit in GDScript, not widening
+- Variant annotations — skipped (no narrowing possible)
+- Container types (`Array`, `Dictionary`) — handled by GD3025, not GD3022
+- `_`-prefixed parameters — skipped by GD7020
+
+---
+
 ## 11. Symbol Resolution & References
 
 ### Symbol Kinds
@@ -483,6 +554,45 @@ Five-level provider chain, queried in order:
 - Cross-file analysis via project model
 - Autoload awareness — symbols may be referenced by autoload name externally
 - Underscore prefix convention (`_var`) — intentionally unused, no warning
+
+### Reason Codes
+
+| Code | Meaning |
+|------|---------|
+| `VNR` | Variable Never Read |
+| `VEX` | Variable has `@export` (engine-visible) |
+| `VOR` | Variable has `@onready` (engine-managed) |
+| `FNC` | Function has No Callers |
+| `FDT` | Function may be called via Duck-Typing |
+| `SNE` | Signal Never Emitted |
+| `SCB` | Signal Connected But never emitted |
+| `CNU` | Constant Never Used |
+| `PNU` | Parameter Never Used |
+| `UCR` | Unreachable Code |
+| `ENU` | Enum value Never Used |
+| `ICU` | Inner Class Unused |
+
+### Reflection-Aware Suppression
+
+`GDReflectionCallSiteCollector` detects reflection patterns that make symbols reachable at runtime:
+
+| Pattern | Suppresses |
+|---------|-----------|
+| `get_method_list()` + `call()` / `callv()` | Unused functions |
+| `get_property_list()` + `get()` / `set()` | Unused variables |
+| `get_signal_list()` + `emit_signal()` | Unused signals |
+
+- Items reachable via reflection are suppressed with evidence (source file, call site line)
+- `emit_signal("name")` string literals are linked to signal symbols
+- Framework method prefixes (`test_` in test classes) are excluded
+- `@export`/`@onready` variables downgraded to Potential confidence
+
+### Evidence Tracking
+
+Each dead code item carries `GDDeadCodeEvidence`:
+- Whether the symbol is virtual/entrypoint
+- Reflection sites that reference it
+- Confidence level (Strict, Potential, NameMatch)
 
 ---
 
@@ -606,6 +716,10 @@ Five-level provider chain, queried in order:
 | GD3019 | ComparisonWithNull | Error | Comparison operator (`<`, `>`, `<=`, `>=`) with null |
 | GD3020 | ComparisonWithPotentiallyNull | Warning | Comparison with potentially null variable |
 | GD3021 | IncompatibleComparisonTypes | Error | Comparison with incompatible types (`"str" < 5`) |
+| GD3022 | AnnotationWiderThanInferred | Hint | Annotation is wider than inferred type (`var enemy: Node = Sprite2D.new()`) |
+| GD3023 | InconsistentReturnTypes | Warning | Function returns different types in different branches (`int` vs `String`) |
+| GD3024 | MissingReturnInBranch | Warning | Non-void function has code paths without explicit `return` |
+| GD3025 | ContainerMissingSpecialization | Hint | Bare `Array`/`Dictionary` could be specialized based on usage (`Array[int]`) |
 
 ### GD4xxx: Call Errors
 
@@ -671,6 +785,10 @@ Five-level provider chain, queried in order:
 | GD7016 | DynamicPropertyNotFound | Warning | Property in `get()`/`set()` not found on known type |
 | GD7017 | ConditionalNodeAccess | Hint | Node may be absent — access without null check |
 | GD7018 | NodeAccessBeforeReady | Warning | `$Node` or `get_node()` in class initializer without `@onready` |
+| GD7019 | TypeWideningAssignment | Warning | Assignment widens typed variable (`sprite = get_node("X")` widens `Sprite2D` to `Node`) |
+| GD7020 | CallSiteParameterTypeConsensus | Hint | All callers pass same type for untyped parameter (off by default) |
+| GD7021 | UntypedContainerElementAccess | Warning | For-loop over untyped Array, elements used as specific type (off by default) |
+| GD7022 | RedundantAnnotation | Hint | Type annotation is obvious from literal (`var x: int = 5`) (off by default) |
 
 ### GD8xxx: Abstract Class Errors
 
@@ -709,6 +827,11 @@ Five-level provider chain, queried in order:
 | GDDynamicCallValidator | GD7015-7016 | Dynamic `call()`/`get()`/`set()` |
 | GDSceneNodeValidator | GD4011-4012 | Node paths against scene data |
 | GDNodeLifecycleValidator | GD7018 | Node access lifecycle |
+| GDReturnConsistencyValidator | GD3023-3024 | Return type consistency + missing returns |
+| GDAnnotationNarrowingValidator | GD3022, GD7022 | Annotation wider than inferred + redundant annotations |
+| GDTypeWideningValidator | GD7019 | Assignment widens typed variable |
+| GDContainerSpecializationValidator | GD3025, GD7021 | Container specialization + untyped element access |
+| GDParameterTypeHintValidator | GD7020 | Call-site parameter type consensus |
 
 ---
 
@@ -815,7 +938,7 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 | GDRenameService | Cross-file | Symbol rename with conflict detection, Strict/Potential confidence |
 | GDFindReferencesService | Cross-file | Find all references categorized by confidence and kind |
 | GDGoToDefinitionService | Single-file | Position > declaration location |
-| GDAddTypeAnnotationsService | Single-file | Add type annotations based on inference (`PlanFile()` only) |
+| GDAddTypeAnnotationsService | Single-file | Add type annotations based on inference (`PlanFile()` only): variables, parameters, return types |
 | GDAddTypeAnnotationService | Single-file | Add single type annotation |
 | GDReorderMembersService | Single-file | Reorder class members by convention (`PlanFile()` only) |
 | GDExtractMethodService | Single-file | Extract selected statements into new method |
@@ -871,7 +994,7 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 
 ## 24. CLI Commands
 
-### Base Commands (14)
+### Base Commands (17)
 
 | Command | Description |
 |---------|-------------|
@@ -883,12 +1006,15 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 | `symbols` | Extract document symbols (methods, variables, signals, constants) |
 | `find-refs` | Find all references to a symbol (cross-file, position-based, `--explain`) |
 | `rename` | Safe symbol rename (`--dry-run`, `--diff`, `--apply`) |
+| `dead-code` | Detect unused code with reflection-aware suppression (`--explain`, `--fail-if-found`) |
+| `deps` | Dependency graph visualization with cycle detection (`--fail-on-cycles`) |
+| `metrics` | Code metrics (complexity, maintainability, scene/resource flow) |
+| `type-coverage` | Type annotation coverage report (per-file and project-wide) |
+| `stats` | Project statistics (scenes, resources, signals, ANSI output) |
 | `parse` | AST debug output |
 | `extract-style` | Detect formatting style from existing code |
-| `stats` | Project statistics (scenes, resources, signals, ANSI output) |
-| `deps` | Dependency graph visualization (ANSI output) |
-| `metrics` | Code metrics (complexity, maintainability, scene/resource flow) |
 | `init` | Project initialization |
+| `watch` | *[Experimental]* Real-time file monitoring |
 
 ### Key Options
 
@@ -903,6 +1029,11 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 | `--file` | find-refs | Scope to specific file |
 | `--line` / `--column` | find-refs | Position-based symbol lookup |
 | `--no-unrelated` | find-refs | Hide same-name different-symbol section |
+| `--explain` | dead-code | Show evidence details per item |
+| `--exclude-tests` | dead-code | Skip test files |
+| `--show-suppressed` | dead-code | Show items suppressed by reflection |
+| `--fail-if-found` | dead-code | Exit with error if any dead code found |
+| `--fail-on-cycles` | deps | Exit with error if circular dependencies found |
 
 ### Exit Codes
 
@@ -970,17 +1101,18 @@ call_unknown()
 
 | Category | Count |
 |----------|-------|
-| Diagnostic codes (GDxxxx) | 85 |
+| Diagnostic codes (GDxxxx) | 93 |
 | Linting rules (GDLxxx) | 57 |
 | Refactoring services | 17 |
 | IDE handlers (base) | 12 |
 | IDE handlers (pro) | 3 |
-| CLI commands (base) | 14 |
+| CLI commands (base) | 17 |
 | Type providers | 5 |
 | Dead code categories | 8 |
+| Dead code reason codes | 12 |
 | Resource categories | 14 |
-| Verified diagnostics (TDD) | 1,065 |
-| Automated tests | 5,000+ |
+| Verified diagnostics (TDD) | 1,122 |
+| Automated tests | 5,700+ |
 
 
 ## Symbol resolution and indexing
