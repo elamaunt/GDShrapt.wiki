@@ -34,12 +34,18 @@ The engine builds a project model from:
 - `.gd` scripts
 - project configuration
 - `.tscn` scenes (nodes + signal connections)
+- `.tres` resource files (property references, script bindings)
 - built-in Godot type metadata (TypesMap)
+- C# project files (`.csproj`) for mixed-language interop detection
 
 It then provides:
 - symbol tables and cross-file resolution
 - flow-sensitive type inference
 - reference indexing (find refs, rename planning, etc.)
+- escape analysis (locally-constructed non-escaping objects)
+- static value analysis (compile-time constant resolution)
+- smart reflection analysis (runtime member access pattern detection)
+- provenance tracing (argument type origin through call chains)
 
 
 ---
@@ -57,6 +63,7 @@ The engine infers types for every GDScript expression:
 | Integer literal (`42`) | `int` |
 | Float literal (`3.14`) | `float` |
 | String literal (`"hello"`) | `String` |
+| Raw string literal (`r"hello"`) | `String` |
 | StringName literal (`&"name"`) | `StringName` |
 | Boolean literal (`true`) | `bool` |
 | Null literal (`null`) | `null` |
@@ -76,11 +83,28 @@ The engine infers types for every GDScript expression:
 | Preload (`preload("res://...")`) | Resolved resource type from path |
 | Load (`load("res://...")`) | Resolved resource type from path |
 | Node path (`$Path`, `%Unique`) | Node type from scene hierarchy |
-| Match expression | Type from matched pattern |
+| Match case binding (`var x:`) | Type from match subject (see Match Case Binding Inference below) |
 | Assignment (`x = val`) | Assigned value type |
 | Lambda (`func(x): return x`) | Body return type inference |
 | Static var | Type from initializer |
 | Const | Type from initializer value |
+
+### Match Case Binding Inference
+
+`var x` bindings in `match` patterns infer their type from the match subject expression. Inference is implemented across 4 layers (expression-level, flow analysis, symbol query, confidence resolver) with shared helpers in `GDMatchPatternHelper`.
+
+| Pattern | Subject Type | Binding Type | Confidence |
+|---------|-------------|--------------|------------|
+| `var x:` | `T` (known) | `T` | High |
+| `var x:` | `Variant` | `Variant` | Unknown |
+| `[var x, ..]` | `Array[T]` | `T` | High |
+| `[var x, ..]` | `Array` | `Variant` | Medium |
+| `[var x, ..]` | `PackedInt32Array` | `int` | High |
+| `{"k": var v}` | `Dictionary[K,V]` | `V` | High |
+| `{"k": var v}` | `Dictionary` | `Variant` | Medium |
+| `var x when x is T:` | any | `T` | High (guard narrowing, highest priority) |
+
+Three binding contexts are detected by walking the parent chain: **Direct** (simple `var x:`), **ArrayElement** (`[var x, ..]`), **DictionaryValue** (`{"k": var v}`). Guard condition narrowing (`when x is Type`) always takes priority.
 
 ### Bidirectional Inference
 
@@ -127,6 +151,29 @@ Used by `GDReturnConsistencyValidator` (GD3023, GD3024) and available to externa
 - Generic type parameter count validation (`Array[int, String]` > error)
 - Hashable key type validation for Dictionary (`Dictionary[Array, int]` > error, Array not hashable)
 
+### Collection Method Return Type Inference
+
+Methods on `Array` and `Dictionary` preserve or transform element types based on `TypeInferenceMetadata.json`:
+
+| Method | Return Type Role | Inferred Result |
+|--------|-----------------|-----------------|
+| `filter()` | `self` | Same `Array[T]` as receiver |
+| `map()` | `callable_return_array` | `Array[R]` where `R` = lambda/method return type |
+| `slice()` | `self` | Same `Array[T]` as receiver |
+| `duplicate()` | `self` | Same `Array[T]` as receiver |
+| `front()`, `back()`, `pick_random()`, `pop_*()` | `element` | `T` from `Array[T]` |
+| `Dictionary.keys()` | `keys_array` | `Array[K]` from `Dictionary[K,V]` |
+| `Dictionary.values()` | `values_array` | `Array[V]` from `Dictionary[K,V]` |
+
+**`map()` inference** supports three callable forms:
+1. **Inline lambda**: `arr.map(func(x): return str(x))` — infers `String` from lambda body
+2. **Local/inherited method reference**: `arr.map(my_transform)` — infers from method return type annotation or body
+3. **Member access reference**: `arr.map(obj.method)` — resolves via type hierarchy
+
+Method references use the same cross-file resolution as regular method calls (inheritance chain traversal via runtime provider). If a method has `-> Variant` annotation but its body returns a narrower type, the inferred type is preferred.
+
+Chained calls are supported: `arr.filter(...).map(func(x): return str(x))` correctly infers `Array[String]`.
+
 ### Recursion Protection
 
 - `MaxInferenceDepth = 50` — deep expression chains fall back to `Variant`
@@ -143,7 +190,7 @@ Used by `GDReturnConsistencyValidator` (GD3023, GD3024) and available to externa
 - Variable type tracking through assignments — type changes at each assignment point
 - **If/elif/else**: creates child states per branch, merges on exit (union of branch types)
 - **For/while loops**: fixed-point iteration (max 10 iterations until types stabilize)
-- **Match statements**: per-case flow states with pattern-based narrowing
+- **Match statements**: per-case flow states with pattern-based narrowing; `_matchSubjectStack` tracks the match subject expression so bindings can infer their type from it
 - **Lambdas**: captures flow state at definition time (not invocation time)
 
 ### Type Narrowing
@@ -344,12 +391,41 @@ Analyzes how an untyped parameter is used to build structural constraints:
 
 `Texture`, `Audio`, `Font`, `Material`, `Shader`, `Theme`, `StyleBox`, `SpriteFrames`, `Animation`, `TileSet`, `Mesh`, `PackedScene`, `Script`, `Other`
 
+### .tres Resource Parsing
+
+`GDTresParser` provides full parsing of Godot `.tres` (text resource) files:
+
+| Method | Returns |
+|--------|---------|
+| `ParseResourceType()` | Resource type from `[gd_resource]` header |
+| `ParseScriptClass()` | Script class name |
+| `ParseExtResources()` | All `[ext_resource]` references with paths |
+| `ParseResourceProperties()` | Property assignments with line numbers and string values |
+| `ParseFull()` | Complete parse result (all of above) |
+
+`GDTresResourceProvider` caches parsed results and builds a property index by class name for dead code and reference queries.
+
 ### Resource Flow Graph
 
 - Nodes for each resource in project
 - Edge sources: `CodePreload`, `CodeLoad`, `CodeResourceLoader`, `SceneReference`, `ProjectSettings`
 - Orphan resource detection
 - Cycle detection in resource references
+
+---
+
+## 8a. Project Configuration Parsing
+
+### GDGodotProjectParser
+
+Enhanced parsing of `project.godot` and project structure:
+
+| Capability | Description |
+|------------|-------------|
+| Godot version detection | Extracts engine version from `config/features` |
+| UID path resolution | `uid://` paths resolved from `.uid` sidecar files and `.tscn`/`.tres` headers (Godot 4.4+) |
+| Autoload parsing | Including UID-referenced autoloads |
+| C# project detection | Scans for `.csproj` files indicating mixed-language project |
 
 ---
 
@@ -381,6 +457,7 @@ Five-level provider chain, queried in order:
 - Method signatures with inferred return types
 - Property type information
 - Thread-safe concurrent inference for parallel analysis
+- **Preload alias resolution**: `const Alias := preload("res://script.gd")` maps alias names to canonical type names. Three-pass resolution: direct `class_name` lookup → path-based extends → preload alias index. Type names are normalized through `NormalizeTypeName()` for consistent cross-file resolution.
 
 ---
 
@@ -405,7 +482,7 @@ Leverages provenance data from the type inference engine to validate, recommend,
 
 | Diagnostic | Fires When | Uses |
 |-----------|-----------|------|
-| GD3022 AnnotationWiderThanInferred | `var enemy: Node = Sprite2D.new()` | `IsAssignableTo()` on inferred vs declared |
+| GD3022 AnnotationWiderThanInferred | `var enemy: Node = Sprite2D.new()`, `for x: Variant in range(10)` | `IsAssignableTo()` on inferred vs declared; for-loop iterator vs element type |
 | GD3023 InconsistentReturnTypes | `return 5` in one branch, `return "x"` in another | `AnalyzeMethodReturns()` |
 | GD3024 MissingReturnInBranch | `-> int` function has implicit fallthrough path | `AnalyzeMethodReturns()` + `HasImplicitReturn` |
 | GD3025 ContainerMissingSpecialization | `var scores: Array = []` with `append(10)` usage | `GetContainerElementType()` |
@@ -439,7 +516,7 @@ Severity is configurable for hint-level diagnostics:
 
 - Null initializers (`var x: Node = null`) — standard pattern, not "wider than null"
 - Numeric conversions (`int` ↔ `float`) — implicit in GDScript, not widening
-- Variant annotations — skipped (no narrowing possible)
+- Variant annotations — skipped for variable assignments (no narrowing possible); for-loop `Variant` annotations produce GD3022 when element type is known
 - Container types (`Array`, `Dictionary`) — handled by GD3025, not GD3022
 - `_`-prefixed parameters — skipped by GD7020
 
@@ -447,9 +524,28 @@ Severity is configurable for hint-level diagnostics:
 
 ## 11. Symbol Resolution & References
 
+### Scope Resolution
+
+Hierarchical scope chain with precise boundary detection for accurate symbol isolation:
+
+| Scope Boundary | Effect |
+|----------------|--------|
+| Method / Lambda | Standard function scope |
+| For-loop statement | Iterator variable scoped to loop body only |
+| If / Elif / Else branches | Variables in branch scoped to that branch |
+| While statement | Loop body scope |
+| Match case | Pattern-binding scope |
+| Get/Set accessor body | Accessor-local variables isolated from each other |
+
+**Positional resolution**: when multiple symbols share the same scope (e.g., two local variables with the same name at different points), the resolver picks the closest declaration before the reference point.
+
+**Lookup priority**: local scope is checked before built-in types, allowing local constants to shadow built-in names when needed.
+
+**Self-reference resolution**: `self` literal resolves to the actual script type name for member access, enabling proper reference tracking for class-level members accessed via `self`.
+
 ### Symbol Kinds
 
-`Variable`, `Method`, `Signal`, `Constant`, `Enum`, `EnumValue`, `InnerClass`
+`Variable`, `Constant`, `Parameter`, `Method`, `Signal`, `Class`, `Enum`, `EnumValue`, `Property`, `Iterator`, `MatchCaseBinding`, `InnerClass`
 
 ### Reference Kinds
 
@@ -505,6 +601,7 @@ Severity is configurable for hint-level diagnostics:
 ### Lambda Type Service
 
 - Lambda parameter inference from call sites (what types are passed to the lambda)
+- Lambda return type inference from body (used by `map()` to determine result element type)
 - Inter-procedural call site collection
 - Lambda capture flow analysis (captures definition-time types, not invocation-time)
 - Call site accumulation across project
@@ -555,6 +652,73 @@ Severity is configurable for hint-level diagnostics:
 - Autoload awareness — symbols may be referenced by autoload name externally
 - Underscore prefix convention (`_var`) — intentionally unused, no warning
 
+### Escape Analysis
+
+Detects locally-constructed objects that never escape their scope, enabling high-confidence dead code detection:
+
+| Condition | Check |
+|-----------|-------|
+| Local variable only | Not a parameter or class member |
+| Constructor initializer | `Type.new()`, `[]`, `{}`, `Vector2()`, etc. |
+| All writes are constructors | Reassignments are also from `.new()` or literals |
+| No non-property-write reads | Only accessed as `obj.prop = val` or `obj[idx] = val` |
+| No escape in AST | Not passed to calls, not returned, not assigned to other vars |
+
+When all conditions are met, the variable is marked dead with `VPW` reason code at **Strict** confidence.
+
+**Self-escape tracking**: `IsSelfPassedExternally()` detects when `self` is passed as an argument or stored in arrays. When self escapes, non-private members on the class are downgraded to **Potential** confidence (`VDA` reason code).
+
+### Static Value Analyzer
+
+Three-layer compile-time constant resolution used by reflection analysis and dead code detection:
+
+| Layer | Resolves | Example |
+|-------|----------|---------|
+| 1. Literal + binary ops | String/int literals, `"a" + "b"` | `emit_signal("on_" + "hit")` → `"on_hit"` |
+| 2. Cross-file constants | `const NAME := "value"` across files | `OtherClass.SIGNAL_NAME` |
+| 3. Call-site parameter flow | Parameter values from callers via `GDCallSiteRegistry` | `func emit(name): emit_signal(name)` traced back to call sites |
+
+Resolution depth is limited to 3. Returns `GDResolvedValue` with value, source node (for renames), and confidence level. Extensible via `IGDStaticValueRules` interface (currently implements `GDStringValueRules` for string operations).
+
+### Dynamic Emit Analysis
+
+`GDDynamicEmitAnalyzer` traces signal names through dynamic `emit_signal()` patterns where the signal name is a parameter:
+
+- Follows string arguments through local calls and `.bind()` patterns
+- Cross-file tracing via `GDCallSiteRegistry`
+- Prevents false "unused signal" reports when signals are emitted dynamically
+
+### Expression Dispatch Detection
+
+`GDExpressionDispatchCollector` detects GDScript eval/dispatch patterns:
+
+- `Expression.parse()` and `.execute()` calls
+- String `.replace()` chains containing function names
+- String literals containing embedded function references
+- Parses embedded GDScript strings to find method references
+
+### .tres Resource File Scanning
+
+`GDTresParser` parses Godot `.tres` (text resource) files to extract property assignments:
+
+| Extracted Data | Used For |
+|----------------|----------|
+| Resource type | Linking to script class |
+| Script class / ext_resource paths | Mapping properties to types |
+| `[resource]` section properties | Dead code suppression (`TRF` reason code) |
+
+`GDTresResourceProvider` builds a property index by class name. Members referenced in `.tres` files are not reported as dead code.
+
+### C# Interop Awareness
+
+`GDCSharpInteropIndex` detects C# code in mixed-language Godot projects:
+
+- Scans for `.csproj` and `.cs` files
+- Identifies C# autoloads and scene bindings
+- Public members on autoloaded classes are downgraded to **Potential** confidence (`CSI` reason code)
+- Rename and find-refs commands warn about potential C# references
+- No actual C# parsing — lightweight surface detection only
+
 ### Reason Codes
 
 | Code | Meaning |
@@ -562,8 +726,11 @@ Severity is configurable for hint-level diagnostics:
 | `VNR` | Variable Never Read |
 | `VEX` | Variable has `@export` (engine-visible) |
 | `VOR` | Variable has `@onready` (engine-managed) |
+| `VPW` | Variable only used as property/indexer write on locally-constructed non-escaping object |
+| `VDA` | Variable accessed via dynamic access (self passed externally) |
 | `FNC` | Function has No Callers |
 | `FDT` | Function may be called via Duck-Typing |
+| `FPA` | Found as Public API (`class_name` visibility) |
 | `SNE` | Signal Never Emitted |
 | `SCB` | Signal Connected But never emitted |
 | `CNU` | Constant Never Used |
@@ -571,6 +738,28 @@ Severity is configurable for hint-level diagnostics:
 | `UCR` | Unreachable Code |
 | `ENU` | Enum value Never Used |
 | `ICU` | Inner Class Unused |
+| `CSI` | C# Singleton Interop (public member in project with C# code) |
+| `TRF` | TRES Resource reference (member referenced in .tres file) |
+| `PAA` | Public API Annotation (`@public_api` suppression) |
+| `DUA` | Dynamic Use Annotation (`@dynamic_use` suppression) |
+| `CUA` | Custom User Annotation (`--suppress-annotation` suppression) |
+
+### Annotation-Based Suppression
+
+Members annotated with `@public_api` or `@dynamic_use` are completely excluded from dead code reports:
+
+- **`@public_api`** — marks a member as part of the public API (consumed externally by plugins, mods, tooling)
+- **`@dynamic_use`** — marks a member as accessed dynamically at runtime (reflection, string-based dispatch, external frameworks)
+
+Applies to: variables, functions, signals, constants, inner classes (all `GDClassMember` subtypes).
+Does **not** apply to: parameters, enum values, unreachable code blocks.
+
+Custom annotations can be registered via `--suppress-annotation <name>` CLI option (repeatable). All annotation suppression can be disabled with `--no-suppress-annotations`.
+
+The CLI output shows:
+- Suppressed count in the header line: `(+N by annotations suppressed)`
+- Suppressed count in the `Analysis scope` section (with `--explain`)
+- A one-time hint: `Hint: Use @public_api or @dynamic_use to suppress intentionally unused declarations.`
 
 ### Reflection-Aware Suppression
 
@@ -582,16 +771,60 @@ Severity is configurable for hint-level diagnostics:
 | `get_property_list()` + `get()` / `set()` | Unused variables |
 | `get_signal_list()` + `emit_signal()` | Unused signals |
 
-- Items reachable via reflection are suppressed with evidence (source file, call site line)
-- `emit_signal("name")` string literals are linked to signal symbols
-- Framework method prefixes (`test_` in test classes) are excluded
-- `@export`/`@onready` variables downgraded to Potential confidence
+### Smart Reflection Analysis
+
+Beyond simple reflection pattern detection, the engine performs **smart reflection analysis** that resolves string arguments at compile-time:
+
+| Reflection API | Tracked Calls |
+|----------------|---------------|
+| Method calls | `call`, `callv`, `call_deferred`, `rpc`, `rpc_id`, `add_do_method`, `add_undo_method`, `call_group`, `call_group_flags` |
+| Property access | `set`, `get`, `set_deferred`, `get_indexed`, `set_indexed`, `add_do_property`, `add_undo_property` |
+| Signal ops | `emit_signal`, `connect`, `disconnect`, `is_connected`, `has_user_signal` |
+
+For each reflection call with typed object + string argument:
+1. Resolve string value at compile-time (via `GDStaticValueAnalyzer`)
+2. Check if resolved value matches a member on the typed object
+3. Register as reference (suppresses dead code, enriches find-refs)
+
+### Name Filter Extraction (Guard Conditions)
+
+When reflection patterns iterate via `get_method_list()` / `get_property_list()` / `get_signal_list()`, the collector extracts guard conditions from surrounding `if` statements:
+
+| Guard Pattern | Filter Kind |
+|---------------|-------------|
+| `method.name.begins_with("test_")` | BeginsWith |
+| `method.name.ends_with("_handler")` | EndsWith |
+| `method.name.contains("_")` | Contains |
+| `method.name == "exact"` | Exact |
+| `"text" in method.name` | Contains (alt syntax) |
+
+Recursive filter extraction through AND/OR conditions. Items kept alive by reflection are tracked in `GDDeadCodeReport.DroppedByReflection`.
+
+### False Positive Reduction Summary
+
+| Strategy | What It Prevents |
+|----------|-----------------|
+| Escape analysis | FP on locally-constructed objects used only for property writes |
+| Static value analysis | FP when signal names are stored in constants or passed as parameters |
+| Dynamic emit tracing | FP on signals emitted through wrapper functions |
+| Expression dispatch | FP on methods called via `Expression.parse()` |
+| .tres resource scanning | FP on properties set in resource files |
+| C# interop detection | FP on members accessible from C# code |
+| Reflection pattern matching | FP on members accessed via `call()`/`get()`/`set()` |
+| Framework method prefixes | FP on `test_*` methods in test classes |
+| Self-escape tracking | FP on non-private members when `self` is passed externally |
+| Variant member access | FP when Variant-typed variables access members by name |
+| `emit_signal("name")` linking | FP on signals emitted via string literal |
+| Public API detection | FP on `class_name` public members (downgraded, not suppressed) |
 
 ### Evidence Tracking
 
 Each dead code item carries `GDDeadCodeEvidence`:
 - Whether the symbol is virtual/entrypoint
 - Reflection sites that reference it
+- Call sites scanned, signal connections checked
+- Duck-type match attempts
+- Cross-file access checks performed
 - Confidence level (Strict, Potential, NameMatch)
 
 ---
@@ -698,7 +931,7 @@ Each dead code item carries `GDDeadCodeEvidence`:
 | GD3001 | TypeMismatch | Warning | Types incompatible in operation |
 | GD3002 | InvalidOperandType | Error | Invalid operand type for operator |
 | GD3003 | InvalidAssignment | Warning | Cannot assign value of one type to another |
-| GD3004 | TypeAnnotationMismatch | Warning | Type annotation doesn't match value |
+| GD3004 | TypeAnnotationMismatch | Warning | Type annotation doesn't match value (includes for-loop variable vs collection element type) |
 | GD3005 | UnknownBaseType | Warning | Unknown type in `extends` clause |
 | GD3006 | UnknownType | Warning | Unknown type in type annotation |
 | GD3007 | IncompatibleReturnType | Warning | Return type doesn't match declared type |
@@ -716,7 +949,7 @@ Each dead code item carries `GDDeadCodeEvidence`:
 | GD3019 | ComparisonWithNull | Error | Comparison operator (`<`, `>`, `<=`, `>=`) with null |
 | GD3020 | ComparisonWithPotentiallyNull | Warning | Comparison with potentially null variable |
 | GD3021 | IncompatibleComparisonTypes | Error | Comparison with incompatible types (`"str" < 5`) |
-| GD3022 | AnnotationWiderThanInferred | Hint | Annotation is wider than inferred type (`var enemy: Node = Sprite2D.new()`) |
+| GD3022 | AnnotationWiderThanInferred | Hint | Annotation is wider than inferred type (`var enemy: Node = Sprite2D.new()`, `for x: Variant in range(10)`) |
 | GD3023 | InconsistentReturnTypes | Warning | Function returns different types in different branches (`int` vs `String`) |
 | GD3024 | MissingReturnInBranch | Warning | Non-void function has code paths without explicit `return` |
 | GD3025 | ContainerMissingSpecialization | Hint | Bare `Array`/`Dictionary` could be specialized based on usage (`Array[int]`) |
@@ -816,7 +1049,7 @@ Each dead code item carries `GDDeadCodeEvidence`:
 | GDControlFlowValidator | GD5001-5009 | Control flow structure |
 | GDIndentationValidator | GD6xxx | Indentation |
 | GDAbstractValidator | GD8xxx | Abstract classes |
-| GDTypeValidator | GD3001-3004, GD3007, GD3019-3021, GD4004 | Type compatibility |
+| GDTypeValidator | GD3001-3004, GD3007, GD3019-3022, GD4004 | Type compatibility (includes for-loop variable type validation) |
 | GDMemberAccessValidator | GD3008-3009, GD3011, GD7001-7004, GD9001-9002 | Member resolution + duck typing |
 | GDArgumentTypeValidator | GD3010 | Call argument types |
 | GDIndexerValidator | GD3013-3015 | Indexer key types |
@@ -832,6 +1065,12 @@ Each dead code item carries `GDDeadCodeEvidence`:
 | GDTypeWideningValidator | GD7019 | Assignment widens typed variable |
 | GDContainerSpecializationValidator | GD3025, GD7021 | Container specialization + untyped element access |
 | GDParameterTypeHintValidator | GD7020 | Call-site parameter type consensus |
+
+### Validation Check Selection
+
+The `validate` command supports granular check selection:
+
+`Syntax`, `Scope`, `Types`, `Calls`, `ControlFlow`, `Indentation`, `MemberAccess`, `Abstract`, `Signals`, `ResourcePaths`
 
 ---
 
@@ -931,16 +1170,17 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 
 ---
 
-## 22. Refactoring Services (17)
+## 22. Refactoring Services (18)
 
 | Service | Scope | Description |
 |---------|-------|-------------|
-| GDRenameService | Cross-file | Symbol rename with conflict detection, Strict/Potential confidence |
-| GDFindReferencesService | Cross-file | Find all references categorized by confidence and kind |
+| GDRenameService | Cross-file | Symbol rename with conflict detection, Strict/Potential confidence, reflection + C# interop warnings |
+| GDFindReferencesService | Cross-file | IDE facade: symbol lookup by cursor position, single-file fallback, C# interop enrichment, context text extraction. Delegates cross-file collection to `GDSymbolReferenceCollector` |
+| GDSymbolReferenceCollector | Cross-file | Core reference engine (7-step algorithm): per-file refs, cross-file duck-typing, signal connections, contract strings, reflection patterns, type usages, string warnings. Used directly by rename, find-refs handler, and find-refs service |
 | GDGoToDefinitionService | Single-file | Position > declaration location |
 | GDAddTypeAnnotationsService | Single-file | Add type annotations based on inference (`PlanFile()` only): variables, parameters, return types |
 | GDAddTypeAnnotationService | Single-file | Add single type annotation |
-| GDReorderMembersService | Single-file | Reorder class members by convention (`PlanFile()` only) |
+| GDReorderMembersService | Single-file | Reorder class members by GDScript style guide convention (`PlanFile()` only). Handles `@export`, `@onready`, `@rpc`, `@export_group` annotations without duplication. Blank line output is idempotent with `format` (2 blank lines around functions/inner classes, 1 between different member categories) |
 | GDExtractMethodService | Single-file | Extract selected statements into new method |
 | GDExtractConstantService | Single-file | Extract expression into named constant |
 | GDExtractVariableService | Single-file | Extract expression into local variable |
@@ -994,27 +1234,32 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 
 ## 24. CLI Commands
 
-### Base Commands (17)
+### Base Commands (22)
 
 | Command | Description |
 |---------|-------------|
 | `analyze` | Project-wide analysis (validate + lint), grouped diagnostics output |
 | `check` | Quick diagnostic summary with `--fail-on` CI support |
 | `lint` | Style checking with all linting rules |
-| `validate` | Syntax/scope/type validation (GDxxxx diagnostics) |
+| `validate` | Syntax/scope/type validation (GDxxxx diagnostics), with check selection |
 | `format` | Code formatting (indentation, line wrapping, blank lines) |
 | `symbols` | Extract document symbols (methods, variables, signals, constants) |
 | `find-refs` | Find all references to a symbol (cross-file, position-based, `--explain`) |
 | `rename` | Safe symbol rename (`--dry-run`, `--diff`, `--apply`) |
-| `dead-code` | Detect unused code with reflection-aware suppression (`--explain`, `--fail-if-found`) |
-| `deps` | Dependency graph visualization with cycle detection (`--fail-on-cycles`) |
-| `metrics` | Code metrics (complexity, maintainability, scene/resource flow) |
-| `type-coverage` | Type annotation coverage report (per-file and project-wide) |
-| `stats` | Project statistics (scenes, resources, signals, ANSI output) |
-| `parse` | AST debug output |
-| `extract-style` | Detect formatting style from existing code |
+| `dead-code` | Detect unused code with reflection/escape/TRES/C# interop-aware suppression |
+| `deps` | Dependency graph with cycle detection, scene deps, signal connections |
+| `metrics` | Code metrics (complexity, maintainability, scene/resource flow, ANSI colors) |
+| `type-coverage` | Type annotation coverage report (annotated, inferred, effective) |
+| `reorder-code` | Reorder class members according to GDScript style guide (`--diff`, `--diff-only`). Preserves annotations (`@export`, `@onready`, `@rpc`, `@export_group`) without duplication. Output is idempotent with `format` |
+| `add-types` | Add type annotations to variables based on inference |
+| `stats` | Project statistics with health indicators (ANSI output) |
+| `parse` | AST debug output (tree, JSON, tokens) |
+| `extract-style` | Detect formatting style from existing code (TOML, JSON, text) |
 | `init` | Project initialization |
-| `watch` | *[Experimental]* Real-time file monitoring |
+| `config init` | Create `.gdshrapt.json` with preset selection (minimal, recommended, strict, relaxed, ci, local, team) |
+| `config show` | Display current configuration (raw/effective, text/JSON) |
+| `config validate` | Validate configuration file for errors and conflicts |
+| `watch` | *[Experimental]* Real-time file monitoring with incremental reanalysis |
 
 ### Key Options
 
@@ -1027,13 +1272,27 @@ All naming rules accept: `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `ca
 | `--fail-on` | check | CI exit code control (error/warning/hint) |
 | `--format text\|json` | all | Output format |
 | `--file` | find-refs | Scope to specific file |
-| `--line` / `--column` | find-refs | Position-based symbol lookup |
+| `--line` / `--column` | find-refs, rename | Position-based symbol lookup |
 | `--no-unrelated` | find-refs | Hide same-name different-symbol section |
 | `--explain` | dead-code | Show evidence details per item |
 | `--exclude-tests` | dead-code | Skip test files |
 | `--show-suppressed` | dead-code | Show items suppressed by reflection |
+| `--reflection` | dead-code | Show reflection-based reference details |
+| `--kind` | dead-code | Filter by dead code kind |
+| `--top-n` | dead-code | Limit output to top N items |
 | `--fail-if-found` | dead-code | Exit with error if any dead code found |
+| `--no-suppress-annotations` | dead-code | Disable `@public_api`/`@dynamic_use` suppression |
+| `--suppress-annotation` | dead-code | Custom annotation name for suppression (repeatable) |
+| `--diff` | reorder-code | Show report and code diff |
+| `--diff-only` | reorder-code | Show only code diff |
+| `--order` | reorder-code | Member order preset (default: style-guide) |
 | `--fail-on-cycles` | deps | Exit with error if circular dependencies found |
+| `--min-severity` | analyze, lint, validate | Minimum diagnostic severity to show |
+| `--sort-by` | metrics | Sort metrics output |
+| `--top` | metrics | Limit to top N items |
+| `--fail-above-complexity` | metrics | CI gate for complexity threshold |
+| `--preset` | config init | Configuration preset (minimal, recommended, strict, etc.) |
+| `--force` | config init | Overwrite existing config |
 
 ### Exit Codes
 
@@ -1103,16 +1362,17 @@ call_unknown()
 |----------|-------|
 | Diagnostic codes (GDxxxx) | 93 |
 | Linting rules (GDLxxx) | 57 |
-| Refactoring services | 17 |
+| Refactoring services | 18 |
 | IDE handlers (base) | 12 |
 | IDE handlers (pro) | 3 |
-| CLI commands (base) | 17 |
+| CLI commands (base) | 22 |
 | Type providers | 5 |
 | Dead code categories | 8 |
-| Dead code reason codes | 12 |
+| Dead code reason codes | 17 |
+| Dead code FP reduction strategies | 12 |
 | Resource categories | 14 |
 | Verified diagnostics (TDD) | 1,122 |
-| Automated tests | 5,700+ |
+| Automated tests | 6,200+ |
 
 
 ## Symbol resolution and indexing
